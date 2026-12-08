@@ -1,0 +1,4 @@
+Flask>=3.0,<4.0
+gunicorn>=22.0,<24.0
+yt-dlp[default]
+imageio-ffmpeg>=0.5.1
