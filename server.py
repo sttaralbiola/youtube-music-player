@@ -4,7 +4,6 @@ import json
 import shutil
 import tempfile
 import threading
-import time
 from urllib.parse import quote
 
 import yt_dlp
@@ -73,38 +72,6 @@ def prune_cache():
             os.remove(f)
         except OSError:
             pass
-
-
-# ---- download progress (the player polls /progress while /audio is working) ----
-_progress = {}  # "a:<id>" -> {"stage", "pct", "t"}
-
-
-def _set_progress(key, stage, pct):
-    now = time.time()
-    _progress[key] = {"stage": stage, "pct": int(max(0, min(100, pct))), "t": now}
-    if len(_progress) > 200:  # forget old entries
-        for k in [k for k, v in _progress.items() if now - v["t"] > 600]:
-            _progress.pop(k, None)
-
-
-def make_hook(key, start, end):
-    """yt-dlp progress hook: maps the download to the start..end percent range."""
-
-    def hook(d):
-        status = d.get("status")
-        if status == "downloading":
-            total = d.get("total_bytes") or d.get("total_bytes_estimate")
-            if total:
-                frac = (d.get("downloaded_bytes") or 0) / total
-            elif d.get("fragment_count"):
-                frac = (d.get("fragment_index") or 0) / d["fragment_count"]
-            else:
-                return
-            _set_progress(key, "downloading", start + (end - start) * min(frac, 1.0))
-        elif status == "finished":
-            _set_progress(key, "converting", end)
-
-    return hook
 
 
 @app.route("/")
@@ -236,14 +203,9 @@ def audio():
     canonical = "https://www.youtube.com/watch?v=" + vid
     mp3 = os.path.join(CACHE, vid + ".mp3")
     meta_path = os.path.join(CACHE, vid + ".json")
-    pkey = "a:" + vid
-
-    if not os.path.exists(mp3):
-        _progress.pop(pkey, None)  # forget an old "ready" so the player doesn't see it
 
     with _lock_for(vid):
         if not os.path.exists(mp3):
-            _set_progress(pkey, "starting", 3)
             opts = {
                 "format": "bestaudio/best",
                 "outtmpl": os.path.join(CACHE, vid + ".%(ext)s"),
@@ -255,7 +217,6 @@ def audio():
                 "match_filter": yt_dlp.utils.match_filter_func(
                     f"duration < {MAX_SECONDS}"
                 ),
-                "progress_hooks": [make_hook(pkey, 8, 85)],
                 "postprocessors": [
                     {
                         "key": "FFmpegExtractAudio",
@@ -273,13 +234,11 @@ def audio():
                     info = ydl.extract_info(canonical, download=True)
             except Exception as e:
                 print("Download error:", e)
-                _progress.pop(pkey, None)
                 if looks_blocked(str(e)):
                     return Response("blocked", status=503)
                 return Response("error", status=500)
 
             if not info or not os.path.exists(mp3):
-                _progress.pop(pkey, None)
                 return Response("too long or unavailable", status=413)
 
             with open(meta_path, "w", encoding="utf-8") as f:
@@ -292,7 +251,6 @@ def audio():
                     f,
                 )
             prune_cache()
-            _set_progress(pkey, "ready", 100)
 
     meta = {}
     try:
@@ -306,20 +264,6 @@ def audio():
     resp.headers["X-Channel"] = quote(str(meta.get("channel", "")))
     resp.headers["X-Duration"] = str(meta.get("duration", 0))
     resp.headers["Access-Control-Expose-Headers"] = "X-Title, X-Channel, X-Duration"
-    return resp
-
-
-@app.route("/progress")
-def progress():
-    vid = request.args.get("id", "")
-    if not re.fullmatch(r"[A-Za-z0-9_-]{11}", vid):
-        abort(400)
-    key = "a:" + vid
-    info = _progress.get(key)
-    resp = jsonify(
-        {"stage": info["stage"], "pct": info["pct"]} if info else {"stage": "idle", "pct": 0}
-    )
-    resp.headers["Cache-Control"] = "no-store"
     return resp
 
 
