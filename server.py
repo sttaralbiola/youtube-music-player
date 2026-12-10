@@ -1,10 +1,11 @@
+import glob
+import json
 import os
 import re
-import json
-import time
 import shutil
 import tempfile
 import threading
+import time
 from urllib.parse import quote
 
 import yt_dlp
@@ -15,14 +16,16 @@ app = Flask(__name__)
 CACHE = os.path.join(tempfile.gettempdir(), "ytcache")
 os.makedirs(CACHE, exist_ok=True)
 
-MAX_SECONDS = int(os.environ.get("MAX_SECONDS", 900))  # skip videos longer than 15 min
-MAX_CACHED_TRACKS = 40
+MAX_SECONDS = int(os.environ.get("MAX_SECONDS", 900))
+MAX_CACHED_TRACKS = max(1, int(os.environ.get("MAX_CACHED_TRACKS", 40)))
 
 _locks = {}
 _locks_guard = threading.Lock()
+_active_downloads = set()
+_progress_guard = threading.Lock()
 
-# Optional: YouTube cookies (Netscape format). On Render, upload them as a Secret File
-# named cookies.txt. They are copied to /tmp because yt-dlp writes to the cookie file.
+# Optional YouTube cookies (Netscape format). On Render, provide cookies.txt
+# as a Secret File or set COOKIES_FILE to its path.
 COOKIES_COPY = os.path.join(tempfile.gettempdir(), "yt_cookies.txt")
 _here = os.path.dirname(os.path.abspath(__file__))
 for _p in (
@@ -38,26 +41,27 @@ for _p in (
             print("Can't read cookies:", e)
         break
 
-# yt-dlp uses deno by default. If only node is installed (e.g. Termux), use node.
+# Use Node as the JavaScript runtime when Deno is not installed.
 JS_RUNTIMES = None
 if not shutil.which("deno") and shutil.which("node"):
     JS_RUNTIMES = {"node": {}}
 
-# ---------------------------------------------------------------- progress ---
-# key -> {"stage": "starting|downloading|converting|done|error", "pct": 0-100}
+# key -> {"stage": str, "pct": float, "t": float}
 PROGRESS = {}
 
 
 def set_progress(key, stage, pct=None):
-    cur = PROGRESS.get(key, {})
-    PROGRESS[key] = {
-        "stage": stage,
-        "pct": round(cur.get("pct", 0) if pct is None else pct, 1),
-        "t": time.time(),
-    }
-    if len(PROGRESS) > 200:  # keep the dict small
-        for k in sorted(PROGRESS, key=lambda k: PROGRESS[k]["t"])[:100]:
-            PROGRESS.pop(k, None)
+    with _progress_guard:
+        cur = PROGRESS.get(key, {})
+        PROGRESS[key] = {
+            "stage": stage,
+            "pct": round(cur.get("pct", 0) if pct is None else pct, 1),
+            "t": time.time(),
+        }
+        if len(PROGRESS) > 200:
+            oldest = sorted(PROGRESS, key=lambda k: PROGRESS[k]["t"])[:100]
+            for old_key in oldest:
+                PROGRESS.pop(old_key, None)
 
 
 def make_hooks(key):
@@ -65,7 +69,8 @@ def make_hooks(key):
         if d.get("status") == "downloading":
             total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
             done = d.get("downloaded_bytes") or 0
-            set_progress(key, "downloading", (done / total * 100) if total else 0)
+            pct = (done / total * 100) if total else 0
+            set_progress(key, "downloading", pct)
         elif d.get("status") == "finished":
             set_progress(key, "downloading", 100)
 
@@ -76,46 +81,95 @@ def make_hooks(key):
     return download_hook, postprocess_hook
 
 
-# ----------------------------------------------------------------- helpers ---
 def _lock_for(key):
     with _locks_guard:
         return _locks.setdefault(key, threading.Lock())
 
 
+def _mark_active(key, active):
+    with _locks_guard:
+        if active:
+            _active_downloads.add(key)
+        else:
+            _active_downloads.discard(key)
+
+
 def is_youtube(url):
-    return bool(re.match(r"^https?://([\w-]+\.)?(youtube\.com|youtu\.be)/", url))
+    return bool(re.match(r"^https?://([\w-]+\.)?(youtube\.com|youtu\.be)/", url, re.I))
 
 
 def video_id(url):
-    m = re.search(r"(?:v=|youtu\.be/|/shorts/|/embed/)([A-Za-z0-9_-]{11})", url)
-    return m.group(1) if m else None
+    match = re.search(r"(?:v=|youtu\.be/|/shorts/|/embed/)([A-Za-z0-9_-]{11})(?:[^A-Za-z0-9_-]|$)", url)
+    return match.group(1) if match else None
 
 
 def looks_blocked(msg):
-    msg = msg.lower()
+    msg = str(msg).lower()
     return "sign in" in msg or "confirm you" in msg or "not a bot" in msg
 
 
-def prune_cache():
-    files = [os.path.join(CACHE, f) for f in os.listdir(CACHE)]
-    files = [f for f in files if os.path.isfile(f)]
-    files.sort(key=os.path.getmtime, reverse=True)
-    for f in files[MAX_CACHED_TRACKS * 3:]:
+def _remove_video_files(vid):
+    # Only call while holding this video's lock and after marking it inactive.
+    for path in glob.glob(os.path.join(CACHE, vid + ".*")):
         try:
-            os.remove(f)
+            if os.path.isfile(path):
+                os.remove(path)
         except OSError:
             pass
 
 
+def prune_cache(protected_ids=None):
+    """Prune completed tracks only; never delete another download's .part files."""
+    protected_ids = set(protected_ids or ())
+    try:
+        audio_files = [
+            os.path.join(CACHE, name)
+            for name in os.listdir(CACHE)
+            if name.endswith(".mp3") and os.path.isfile(os.path.join(CACHE, name))
+        ]
+    except OSError:
+        return
+
+    audio_files.sort(key=os.path.getmtime, reverse=True)
+    keep_ids = {os.path.basename(path)[:-4] for path in audio_files[:MAX_CACHED_TRACKS]}
+    with _locks_guard:
+        active = set(_active_downloads)
+
+    cutoff = None
+    if len(audio_files) >= MAX_CACHED_TRACKS:
+        try:
+            cutoff = os.path.getmtime(audio_files[MAX_CACHED_TRACKS - 1])
+        except OSError:
+            cutoff = None
+
+    for mp3 in audio_files[MAX_CACHED_TRACKS:]:
+        vid = os.path.basename(mp3)[:-4]
+        if vid in keep_ids or vid in protected_ids:
+            continue
+        # Take this video's lock and re-check before removing anything. This
+        # avoids racing a request that has just started using the old cache.
+        with _lock_for(vid):
+            with _locks_guard:
+                is_active = vid in _active_downloads
+            if is_active or not os.path.exists(mp3):
+                continue
+            try:
+                if cutoff is not None and os.path.getmtime(mp3) >= cutoff:
+                    continue
+            except OSError:
+                continue
+            _remove_video_files(vid)
+
+
 def base_opts(key=None):
-    """yt-dlp options for the audio download."""
     opts = {
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
         "noprogress": True,
-        "socket_timeout": 20,
-        "retries": 2,
+        "socket_timeout": 25,
+        "retries": 3,
+        "fragment_retries": 3,
         "match_filter": yt_dlp.utils.match_filter_func(f"duration < {MAX_SECONDS}"),
     }
     if key:
@@ -130,29 +184,28 @@ def base_opts(key=None):
 
 
 def clean_title(title):
-    """Drop (Official Video), [Lyrics], etc. so the fallback search stays broad."""
-    t = re.sub(r"[\(\[].*?[\)\]]", " ", title)
-    t = re.sub(r"(?i)\b(official|video|audio|lyrics?|music video|hd|4k)\b", " ", t)
-    return re.sub(r"\s+", " ", t).strip()[:100]
+    title = re.sub(r"[\(\[].*?[\)\]]", " ", title or "")
+    title = re.sub(r"(?i)\b(official|video|audio|lyrics?|music video|hd|4k)\b", " ", title)
+    return re.sub(r"\s+", " ", title).strip()[:100]
 
 
 def pick_entries(entries, seen, limit=12):
     out = []
-    for e in entries or []:
+    for entry in entries or []:
         if len(out) >= limit:
             break
-        if not e or not e.get("id") or e["id"] in seen:
+        if not entry or not entry.get("id") or entry["id"] in seen:
             continue
-        dur = e.get("duration") or 0
-        if dur and dur > MAX_SECONDS:
+        duration = entry.get("duration") or 0
+        if duration and duration > MAX_SECONDS:
             continue
-        seen.add(e["id"])
+        seen.add(entry["id"])
         out.append(
             {
-                "title": e.get("title") or "Unknown",
-                "channel": e.get("channel") or e.get("uploader") or "",
-                "duration": dur,
-                "url": "https://www.youtube.com/watch?v=" + e["id"],
+                "title": entry.get("title") or "Unknown",
+                "channel": entry.get("channel") or entry.get("uploader") or "",
+                "duration": duration,
+                "url": "https://www.youtube.com/watch?v=" + entry["id"],
             }
         )
     return out
@@ -163,10 +216,16 @@ FLAT = {
     "no_warnings": True,
     "extract_flat": True,
     "skip_download": True,
+    "noplaylist": True,
+    "socket_timeout": 20,
+    "retries": 2,
 }
+if JS_RUNTIMES:
+    FLAT["js_runtimes"] = JS_RUNTIMES
+if os.path.exists(COOKIES_COPY):
+    FLAT["cookiefile"] = COOKIES_COPY
 
 
-# ------------------------------------------------------------------ routes ---
 @app.route("/")
 def index():
     return "Sttar YT Music Player server online"
@@ -180,23 +239,24 @@ def health():
 @app.route("/progress")
 def progress():
     key = request.args.get("id", "")[:40]
-    info = PROGRESS.get(key)
-    if not info:
-        return jsonify({"stage": "unknown", "pct": 0})
-    return jsonify({"stage": info["stage"], "pct": info["pct"]})
+    with _progress_guard:
+        info = PROGRESS.get(key)
+        if not info:
+            return jsonify({"stage": "unknown", "pct": 0})
+        return jsonify({"stage": info["stage"], "pct": info["pct"]})
 
 
 @app.route("/search")
 def search():
-    q = request.args.get("q", "").strip()
-    if not q or len(q) > 200:
+    query = request.args.get("q", "").strip()
+    if not query or len(query) > 200:
         abort(400)
     try:
         with yt_dlp.YoutubeDL(FLAT) as ydl:
-            data = ydl.extract_info("ytsearch10:" + q, download=False)
-    except Exception as e:
-        print("Search error:", e)
-        if looks_blocked(str(e)):
+            data = ydl.extract_info("ytsearch10:" + query, download=False)
+    except Exception as exc:
+        print("Search error:", exc)
+        if looks_blocked(exc):
             return Response("blocked", status=503)
         return Response("error", status=500)
     return jsonify(pick_entries((data or {}).get("entries"), set(), 10))
@@ -208,33 +268,34 @@ def related():
     vid = video_id(url) if is_youtube(url) else None
     if not vid:
         abort(400)
+
     title = clean_title(request.args.get("title", ""))
-
     seen = {vid}
-    out = []
+    results = []
 
-    # 1) YouTube Mix (radio) built from this video: same style / genre / vibe
+    # Try YouTube Mix first.
     try:
-        with yt_dlp.YoutubeDL({**FLAT, "playlistend": 25}) as ydl:
+        with yt_dlp.YoutubeDL({**FLAT, "playlistend": 25, "noplaylist": False}) as ydl:
             data = ydl.extract_info(
-                f"https://www.youtube.com/watch?v={vid}&list=RD{vid}", download=False
+                f"https://www.youtube.com/watch?v={vid}&list=RD{vid}",
+                download=False,
             )
-        out = pick_entries((data or {}).get("entries"), seen)
-    except Exception as e:
-        print("Mix error:", e)
-        if looks_blocked(str(e)):
+        results = pick_entries((data or {}).get("entries"), seen)
+    except Exception as exc:
+        print("Mix error:", exc)
+        if looks_blocked(exc):
             return Response("blocked", status=503)
 
-    # 2) Fallback: search using the song title
-    if len(out) < 3 and title:
+    # Fallback search when Mix returns too few tracks.
+    if len(results) < 3 and title:
         try:
             with yt_dlp.YoutubeDL(FLAT) as ydl:
                 data = ydl.extract_info("ytsearch12:" + title, download=False)
-            out += pick_entries((data or {}).get("entries"), seen, 12 - len(out))
-        except Exception as e:
-            print("Related search error:", e)
+            results += pick_entries((data or {}).get("entries"), seen, 12 - len(results))
+        except Exception as exc:
+            print("Related search error:", exc)
 
-    return jsonify(out)
+    return jsonify(results)
 
 
 @app.route("/audio")
@@ -248,10 +309,24 @@ def audio():
     mp3 = os.path.join(CACHE, vid + ".mp3")
     meta_path = os.path.join(CACHE, vid + ".json")
 
+    should_prune = False
+    metadata = {}
+    audio_file = None
     with _lock_for(vid):
-        if os.path.exists(mp3):
+        # Ignore empty/corrupt cache entries instead of repeatedly serving them.
+        if os.path.isfile(mp3) and os.path.getsize(mp3) > 1024:
             set_progress(vid, "done", 100)
+            try:
+                os.utime(mp3, None)  # LRU: recently requested tracks stay cached
+            except OSError:
+                pass
         else:
+            try:
+                if os.path.exists(mp3):
+                    os.remove(mp3)
+            except OSError:
+                pass
+
             set_progress(vid, "starting", 0)
             opts = base_opts(vid)
             opts.update(
@@ -267,45 +342,77 @@ def audio():
                     ],
                 }
             )
+
+            _mark_active(vid, True)
             try:
                 with yt_dlp.YoutubeDL(opts) as ydl:
                     info = ydl.extract_info(canonical, download=True)
-            except Exception as e:
-                print("Download error:", e)
+            except Exception as exc:
+                print("Download error:", exc)
                 set_progress(vid, "error")
-                if looks_blocked(str(e)):
+                _mark_active(vid, False)
+                _remove_video_files(vid)
+                if looks_blocked(exc):
                     return Response("blocked", status=503)
                 return Response("error", status=500)
+            finally:
+                _mark_active(vid, False)
 
-            if not info or not os.path.exists(mp3):
+            if not info or not os.path.isfile(mp3) or os.path.getsize(mp3) <= 1024:
                 set_progress(vid, "error")
+                _remove_video_files(vid)
                 return Response("too long or unavailable", status=413)
 
-            with open(meta_path, "w", encoding="utf-8") as f:
-                json.dump(
-                    {
-                        "title": info.get("title") or "Unknown",
-                        "channel": info.get("channel") or info.get("uploader") or "",
-                        "duration": info.get("duration") or 0,
-                    },
-                    f,
-                )
+            metadata = {
+                "title": info.get("title") or "Unknown",
+                "channel": info.get("channel") or info.get("uploader") or "",
+                "duration": info.get("duration") or 0,
+            }
+            temp_meta = meta_path + ".tmp"
+            try:
+                with open(temp_meta, "w", encoding="utf-8") as file:
+                    json.dump(metadata, file)
+                os.replace(temp_meta, meta_path)
+            except OSError as exc:
+                print("Metadata cache error:", exc)
+                try:
+                    if os.path.exists(temp_meta):
+                        os.remove(temp_meta)
+                except OSError:
+                    pass
+
             set_progress(vid, "done", 100)
-            prune_cache()
+            should_prune = True
 
-    meta = {}
-    try:
-        with open(meta_path, encoding="utf-8") as f:
-            meta = json.load(f)
-    except Exception:
-        pass
+        try:
+            with open(meta_path, encoding="utf-8") as file:
+                metadata = json.load(file)
+        except (OSError, ValueError):
+            metadata = {}
 
-    resp = send_file(mp3, mimetype="audio/mpeg")
-    resp.headers["X-Title"] = quote(str(meta.get("title", "")))
-    resp.headers["X-Channel"] = quote(str(meta.get("channel", "")))
-    resp.headers["X-Duration"] = str(meta.get("duration", 0))
-    resp.headers["Access-Control-Expose-Headers"] = "X-Title, X-Channel, X-Duration"
-    return resp
+        # Open while holding this track's lock so an LRU prune cannot remove
+        # the file between the existence check and opening the response.
+        try:
+            audio_file = open(mp3, "rb")
+        except OSError:
+            return Response("audio cache unavailable; retry", status=503)
+
+    if should_prune:
+        prune_cache(protected_ids={vid})
+
+    response = send_file(
+        audio_file,
+        mimetype="audio/mpeg",
+        as_attachment=False,
+        conditional=False,
+    )
+    response.call_on_close(audio_file.close)
+    response.headers["X-Title"] = quote(str(metadata.get("title", "")), safe="")
+    response.headers["X-Channel"] = quote(str(metadata.get("channel", "")), safe="")
+    response.headers["X-Duration"] = str(metadata.get("duration", 0))
+    response.headers["Access-Control-Expose-Headers"] = "X-Title, X-Channel, X-Duration"
+    response.headers["Cache-Control"] = "public, max-age=86400"
+    return response
 
 
 if __name__ == "__main__":
