@@ -18,11 +18,13 @@ os.makedirs(CACHE, exist_ok=True)
 
 MAX_SECONDS = int(os.environ.get("MAX_SECONDS", 900))
 MAX_CACHED_TRACKS = max(1, int(os.environ.get("MAX_CACHED_TRACKS", 40)))
+MAX_CONCURRENT_DOWNLOADS = max(1, int(os.environ.get("MAX_CONCURRENT_DOWNLOADS", 2)))
 
 _locks = {}
 _locks_guard = threading.Lock()
 _active_downloads = set()
 _progress_guard = threading.Lock()
+_download_semaphore = threading.BoundedSemaphore(MAX_CONCURRENT_DOWNLOADS)
 
 # Optional YouTube cookies (Netscape format). On Render, provide cookies.txt
 # as a Secret File or set COOKIES_FILE to its path.
@@ -345,18 +347,19 @@ def audio():
             )
 
             _mark_active(vid, True)
+            _download_semaphore.acquire()
             try:
                 with yt_dlp.YoutubeDL(opts) as ydl:
                     info = ydl.extract_info(canonical, download=True)
             except Exception as exc:
                 print("Download error:", exc)
                 set_progress(vid, "error")
-                _mark_active(vid, False)
                 _remove_video_files(vid)
                 if looks_blocked(exc):
                     return Response("blocked", status=503)
                 return Response("error", status=500)
             finally:
+                _download_semaphore.release()
                 _mark_active(vid, False)
 
             if not info or not os.path.isfile(mp3) or os.path.getsize(mp3) <= 1024:
