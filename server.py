@@ -1,3 +1,4 @@
+import functools
 import glob
 import json
 import os
@@ -18,6 +19,23 @@ os.makedirs(CACHE, exist_ok=True)
 
 MAX_SECONDS = int(os.environ.get("MAX_SECONDS", 900))
 MAX_CACHED_TRACKS = max(1, int(os.environ.get("MAX_CACHED_TRACKS", 40)))
+
+# How many songs may download/convert at the same time. Every download runs
+# yt-dlp + node + ffmpeg, which is too heavy to run in parallel on small hosts
+# (Render free = 512 MB RAM, shared CPU) - that was the cause of the crashes.
+# Extra requests now wait in line instead of killing the server.
+MAX_CONCURRENT_DOWNLOADS = max(1, int(os.environ.get("MAX_CONCURRENT_DOWNLOADS", 1)))
+# search / related lookups are lighter, but still limited
+MAX_CONCURRENT_LOOKUPS = max(1, int(os.environ.get("MAX_CONCURRENT_LOOKUPS", 3)))
+# how long a request may wait in line before giving up (seconds)
+QUEUE_TIMEOUT = int(os.environ.get("QUEUE_TIMEOUT", 240))
+
+DOWNLOAD_SLOTS = threading.BoundedSemaphore(MAX_CONCURRENT_DOWNLOADS)
+LOOKUP_SLOTS = threading.BoundedSemaphore(MAX_CONCURRENT_LOOKUPS)
+
+# Final cached files only (e.g. dQw4w9WgXcQ.mp3). Skips yt-dlp temp files such
+# as <id>.temp.mp3 that are still being written by ffmpeg.
+TRACK_FILE_RE = re.compile(r"^[A-Za-z0-9_-]{11}\.mp3$")
 
 _locks = {}
 _locks_guard = threading.Lock()
@@ -94,6 +112,21 @@ def _mark_active(key, active):
             _active_downloads.discard(key)
 
 
+def limit_lookups(fn):
+    """Limit how many search/related requests run at once."""
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        if not LOOKUP_SLOTS.acquire(timeout=20):
+            return Response("busy, retry", status=429)
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            LOOKUP_SLOTS.release()
+
+    return wrapper
+
+
 def is_youtube(url):
     return bool(re.match(r"^https?://([\w-]+\.)?(youtube\.com|youtu\.be)/", url, re.I))
 
@@ -119,28 +152,29 @@ def _remove_video_files(vid):
 
 
 def prune_cache(protected_ids=None):
-    """Prune completed tracks only; never delete another download's .part files."""
+    """Prune completed tracks only; never delete another download's temp/.part files."""
     protected_ids = set(protected_ids or ())
     try:
         audio_files = [
             os.path.join(CACHE, name)
             for name in os.listdir(CACHE)
-            if name.endswith(".mp3") and os.path.isfile(os.path.join(CACHE, name))
+            if TRACK_FILE_RE.match(name) and os.path.isfile(os.path.join(CACHE, name))
         ]
     except OSError:
         return
 
-    audio_files.sort(key=os.path.getmtime, reverse=True)
+    def mtime(path):
+        try:
+            return os.path.getmtime(path)
+        except OSError:
+            return 0
+
+    audio_files.sort(key=mtime, reverse=True)
     keep_ids = {os.path.basename(path)[:-4] for path in audio_files[:MAX_CACHED_TRACKS]}
-    with _locks_guard:
-        active = set(_active_downloads)
 
     cutoff = None
     if len(audio_files) >= MAX_CACHED_TRACKS:
-        try:
-            cutoff = os.path.getmtime(audio_files[MAX_CACHED_TRACKS - 1])
-        except OSError:
-            cutoff = None
+        cutoff = mtime(audio_files[MAX_CACHED_TRACKS - 1])
 
     for mp3 in audio_files[MAX_CACHED_TRACKS:]:
         vid = os.path.basename(mp3)[:-4]
@@ -153,10 +187,7 @@ def prune_cache(protected_ids=None):
                 is_active = vid in _active_downloads
             if is_active or not os.path.exists(mp3):
                 continue
-            try:
-                if cutoff is not None and os.path.getmtime(mp3) >= cutoff:
-                    continue
-            except OSError:
+            if cutoff is not None and mtime(mp3) >= cutoff:
                 continue
             _remove_video_files(vid)
 
@@ -247,6 +278,7 @@ def progress():
 
 
 @app.route("/search")
+@limit_lookups
 def search():
     query = request.args.get("q", "").strip()
     if not query or len(query) > 200:
@@ -263,6 +295,7 @@ def search():
 
 
 @app.route("/related")
+@limit_lookups
 def related():
     url = request.args.get("url", "")
     vid = video_id(url) if is_youtube(url) else None
@@ -312,6 +345,7 @@ def audio():
     should_prune = False
     metadata = {}
     audio_file = None
+    # Per-video lock: two requests for the SAME song share one download.
     with _lock_for(vid):
         # Ignore empty/corrupt cache entries instead of repeatedly serving them.
         if os.path.isfile(mp3) and os.path.getsize(mp3) > 1024:
@@ -327,7 +361,16 @@ def audio():
             except OSError:
                 pass
 
+            # Shown as "Starting download..." in the player while waiting in line.
             set_progress(vid, "starting", 0)
+
+            # Global limit: only MAX_CONCURRENT_DOWNLOADS songs download at once.
+            # Different songs wait here for their turn instead of overloading
+            # the server (this is what used to crash it).
+            if not DOWNLOAD_SLOTS.acquire(timeout=QUEUE_TIMEOUT):
+                set_progress(vid, "error")
+                return Response("server busy, retry", status=429)
+
             opts = base_opts(vid)
             opts.update(
                 {
@@ -343,20 +386,25 @@ def audio():
                 }
             )
 
+            info = None
+            error = None
             _mark_active(vid, True)
             try:
                 with yt_dlp.YoutubeDL(opts) as ydl:
                     info = ydl.extract_info(canonical, download=True)
             except Exception as exc:
-                print("Download error:", exc)
-                set_progress(vid, "error")
-                _mark_active(vid, False)
-                _remove_video_files(vid)
-                if looks_blocked(exc):
-                    return Response("blocked", status=503)
-                return Response("error", status=500)
+                error = exc
             finally:
                 _mark_active(vid, False)
+                DOWNLOAD_SLOTS.release()  # always free the slot for the next song
+
+            if error is not None:
+                print("Download error:", error)
+                set_progress(vid, "error")
+                _remove_video_files(vid)
+                if looks_blocked(error):
+                    return Response("blocked", status=503)
+                return Response("error", status=500)
 
             if not info or not os.path.isfile(mp3) or os.path.getsize(mp3) <= 1024:
                 set_progress(vid, "error")
@@ -398,7 +446,12 @@ def audio():
             return Response("audio cache unavailable; retry", status=503)
 
     if should_prune:
-        prune_cache(protected_ids={vid})
+        # Prune in the background so it never delays (or blocks) the response.
+        threading.Thread(
+            target=prune_cache,
+            kwargs={"protected_ids": {vid}},
+            daemon=True,
+        ).start()
 
     response = send_file(
         audio_file,
