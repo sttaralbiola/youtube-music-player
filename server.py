@@ -95,11 +95,18 @@ def _mark_active(key, active):
 
 
 def is_youtube(url):
+    if not isinstance(url, str):
+        return False
     return bool(re.match(r"^https?://([\w-]+\.)?(youtube\.com|youtu\.be)/", url, re.I))
 
 
 def video_id(url):
-    match = re.search(r"(?:v=|youtu\.be/|/shorts/|/embed/)([A-Za-z0-9_-]{11})(?:[^A-Za-z0-9_-]|$)", url)
+    if not isinstance(url, str):
+        return None
+    match = re.search(
+        r"(?:v=|youtu\.be/|/shorts/|/embed/)([A-Za-z0-9_-]{11})(?:[^A-Za-z0-9_-]|$)",
+        url,
+    )
     return match.group(1) if match else None
 
 
@@ -109,7 +116,6 @@ def looks_blocked(msg):
 
 
 def _remove_video_files(vid):
-    # Only call while holding this video's lock and after marking it inactive.
     for path in glob.glob(os.path.join(CACHE, vid + ".*")):
         try:
             if os.path.isfile(path):
@@ -119,7 +125,7 @@ def _remove_video_files(vid):
 
 
 def prune_cache(protected_ids=None):
-    """Prune completed tracks only; never delete another download's .part files."""
+    """Prune completed tracks only; never delete another download's active files."""
     protected_ids = set(protected_ids or ())
     try:
         audio_files = [
@@ -130,24 +136,21 @@ def prune_cache(protected_ids=None):
     except OSError:
         return
 
+    if len(audio_files) <= MAX_CACHED_TRACKS:
+        return
+
     audio_files.sort(key=os.path.getmtime, reverse=True)
-    keep_ids = {os.path.basename(path)[:-4] for path in audio_files[:MAX_CACHED_TRACKS]}
-    with _locks_guard:
-        active = set(_active_downloads)
 
     cutoff = None
-    if len(audio_files) >= MAX_CACHED_TRACKS:
-        try:
-            cutoff = os.path.getmtime(audio_files[MAX_CACHED_TRACKS - 1])
-        except OSError:
-            cutoff = None
+    try:
+        cutoff = os.path.getmtime(audio_files[MAX_CACHED_TRACKS - 1])
+    except OSError:
+        cutoff = None
 
     for mp3 in audio_files[MAX_CACHED_TRACKS:]:
         vid = os.path.basename(mp3)[:-4]
-        if vid in keep_ids or vid in protected_ids:
+        if vid in protected_ids:
             continue
-        # Take this video's lock and re-check before removing anything. This
-        # avoids racing a request that has just started using the old cache.
         with _lock_for(vid):
             with _locks_guard:
                 is_active = vid in _active_downloads
@@ -273,7 +276,6 @@ def related():
     seen = {vid}
     results = []
 
-    # Try YouTube Mix first.
     try:
         with yt_dlp.YoutubeDL({**FLAT, "playlistend": 25, "noplaylist": False}) as ydl:
             data = ydl.extract_info(
@@ -286,11 +288,11 @@ def related():
         if looks_blocked(exc):
             return Response("blocked", status=503)
 
-    # Fallback search when Mix returns too few tracks.
-    if len(results) < 3 and title:
+    fallback_query = title or vid
+    if len(results) < 3 and fallback_query:
         try:
             with yt_dlp.YoutubeDL(FLAT) as ydl:
-                data = ydl.extract_info("ytsearch12:" + title, download=False)
+                data = ydl.extract_info("ytsearch12:" + fallback_query, download=False)
             results += pick_entries((data or {}).get("entries"), seen, 12 - len(results))
         except Exception as exc:
             print("Related search error:", exc)
@@ -313,11 +315,10 @@ def audio():
     metadata = {}
     audio_file = None
     with _lock_for(vid):
-        # Ignore empty/corrupt cache entries instead of repeatedly serving them.
         if os.path.isfile(mp3) and os.path.getsize(mp3) > 1024:
             set_progress(vid, "done", 100)
             try:
-                os.utime(mp3, None)  # LRU: recently requested tracks stay cached
+                os.utime(mp3, None)
             except OSError:
                 pass
         else:
@@ -390,8 +391,6 @@ def audio():
         except (OSError, ValueError):
             metadata = {}
 
-        # Open while holding this track's lock so an LRU prune cannot remove
-        # the file between the existence check and opening the response.
         try:
             audio_file = open(mp3, "rb")
         except OSError:
@@ -400,12 +399,17 @@ def audio():
     if should_prune:
         prune_cache(protected_ids={vid})
 
-    response = send_file(
-        audio_file,
-        mimetype="audio/mpeg",
-        as_attachment=False,
-        conditional=False,
-    )
+    try:
+        response = send_file(
+            audio_file,
+            mimetype="audio/mpeg",
+            as_attachment=False,
+            conditional=False,
+        )
+    except Exception:
+        audio_file.close()
+        raise
+
     response.call_on_close(audio_file.close)
     response.headers["X-Title"] = quote(str(metadata.get("title", "")), safe="")
     response.headers["X-Channel"] = quote(str(metadata.get("channel", "")), safe="")
